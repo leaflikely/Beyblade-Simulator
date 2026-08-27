@@ -121,6 +121,21 @@
   .btn:disabled { opacity: 0.4; cursor: default; }
   .btn-primary { background: var(--good); color: #08201a; }
   .btn-secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); }
+  #home-btn {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    background: var(--panel-2);
+    color: var(--text-dim);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    margin-bottom: 14px;
+  }
+  #home-btn:hover { color: var(--text); border-color: var(--text-dim); }
 
   /* battle screen */
   .players-grid {
@@ -204,18 +219,26 @@
     .score-mid { flex-direction: row; justify-content: center; }
   }
   #wheel-stage { position: relative; width: 280px; height: 280px; margin-bottom: 16px; }
-  #wheel-canvas { width: 280px; height: 280px; transform: rotate(0deg); }
-  #pointer {
+  #wheel-canvas { width: 280px; height: 280px; }
+  #ball-pivot {
     position: absolute;
-    top: -6px;
+    inset: 0;
+    pointer-events: none;
+    z-index: 4;
+    transform: rotate(0deg);
+  }
+  #ball {
+    position: absolute;
+    top: 50%;
     left: 50%;
-    transform: translateX(-50%);
-    width: 0; height: 0;
-    border-left: 12px solid transparent;
-    border-right: 12px solid transparent;
-    border-top: 20px solid #fff;
-    filter: drop-shadow(0 1px 2px rgba(0,0,0,0.5));
-    z-index: 2;
+    width: 9px;
+    height: 9px;
+    margin-top: -4.5px;
+    margin-left: -4.5px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #ffffff, #cfd3da 55%, #8b93a1 100%);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.6);
+    transform: translateY(-125px);
   }
   #countdown {
     display: none;
@@ -539,6 +562,7 @@
 </head>
 <body>
 <div class="app">
+  <button id="home-btn">&#8592; Home</button>
   <header>
     <p class="kicker">NC BLAST community lab</p>
     <h1>Deck battler</h1>
@@ -672,8 +696,8 @@
       <div class="wheel-row">
 
         <div id="wheel-stage">
-          <div id="pointer"></div>
           <canvas id="wheel-canvas" width="280" height="280"></canvas>
+          <div id="ball-pivot"><div id="ball"></div></div>
           <div id="countdown"><span id="countdown-text"></span></div>
           <div id="fanfare"></div>
         </div>
@@ -735,8 +759,9 @@ const FINISH_MIX = FULL_DATA.finishMix;
 const MIRROR_MIX = FULL_DATA.mirrorMix;
 const KEYS = Object.keys(COMBOS);
 const POINTS = { Spin: 1, Over: 2, Burst: 2, Xtreme: 3 };
-const FINISH_COLORS = { Spin: '#2ecc71', Over: '#f1c40f', Burst: '#1e3a8a', Xtreme: '#e63946' };
-const PLAYER_COLORS = { 1: '#4cc9f0', 2: '#f4a261' };
+const PLAYER_COLORS = { 1: '#c0392b', 2: '#242429' }; // red / black, like a roulette wheel
+const XTREME_COLOR = '#1e8449'; // green, like a roulette 0/00 — used for Xtreme regardless of player
+const WHEEL_SLOT_COUNT = 38; // same pocket count as an American roulette wheel
 const SHRINK_K = 30;
 
 let p1Deck = [], p2Deck = [];
@@ -1219,9 +1244,7 @@ function runNextAutoBattle() {
   currentSegments = buildSegments(p1Pick, p2Pick);
   renderWheelStats(currentSegments, p1Pick, p2Pick);
   drawWheel(currentSegments);
-  const canvas = document.getElementById('wheel-canvas');
-  canvas.style.transition = 'none';
-  canvas.style.transform = 'rotate(0deg)';
+  resetWheelAndBall();
   document.getElementById('wheel-wrap').style.display = 'flex';
 
   // In multiplayer, neither browser rolls the dice locally — both sides ask
@@ -1238,23 +1261,108 @@ function runNextAutoBattle() {
   beginSpinSequence(outcome);
 }
 
+const BALL_TRACK_RADIUS = 125;  // sits in the brown track while spinning
+const BALL_REST_RADIUS = 82;    // drops to the middle of the lower colored band once it lands
+const WHEEL_PHASE1_TURNS = 1;    // slow, steady spin while the ball is doing its main spin
+const WHEEL_PHASE2_TURNS = 0.5;  // continues turning, decelerating to a full stop during the fanfare
+const BALL_SPIN_TURNS = 5;
+
+// Kept between beginSpinSequence and finishSpin so the fanfare-time
+// "coupling" step knows exactly where the wheel and ball each ended up
+// after phase 1, and can carry both forward together from there.
+let wheelPhase1RotationDeg = 0;
+let ballPhase1RotationDeg = 0;
+
+function resetWheelAndBall() {
+  const wheelEl = document.getElementById('wheel-canvas');
+  const pivot = document.getElementById('ball-pivot');
+  const ball = document.getElementById('ball');
+  wheelEl.style.transition = 'none';
+  wheelEl.style.transform = 'rotate(0deg)';
+  pivot.style.transition = 'none';
+  pivot.style.transform = 'rotate(0deg)';
+  ball.style.transition = 'none';
+  ball.style.transform = 'translateY(-' + BALL_TRACK_RADIUS + 'px)';
+  wheelPhase1RotationDeg = 0;
+  ballPhase1RotationDeg = 0;
+}
+
 function beginSpinSequence(outcome) {
-  const canvas = document.getElementById('wheel-canvas');
-  const midDeg = (outcome._start + outcome._end) / 2;
-  const targetRotation = (360 - midDeg) % 360;
-  const extraSpins = 5;
-  const totalRotation = targetRotation + 360 * extraSpins;
+  const wheelEl = document.getElementById('wheel-canvas');
+  const pivot = document.getElementById('ball-pivot');
+  const ball = document.getElementById('ball');
+
+  // The wheel spins slowly, clockwise. The ball spins fast, counter-
+  // clockwise — same as a real wheel. The slice positions drawWheel laid
+  // out are fixed relative to the WHEEL, so once the wheel has turned by
+  // wheelPhase1RotationDeg, the target slice has physically moved by that
+  // same amount — the ball has to aim for where the slice actually ends up,
+  // not where it started.
+  wheelPhase1RotationDeg = 360 * WHEEL_PHASE1_TURNS;
+  const sliceMidDeg = (outcome._start + outcome._end) / 2;
+  const targetAbsoluteDeg = (sliceMidDeg + wheelPhase1RotationDeg) % 360;
+  ballPhase1RotationDeg = targetAbsoluteDeg - 360 * BALL_SPIN_TURNS;
 
   runCountdown(() => {
     document.getElementById('status-line').textContent = 'Spinning...';
+
+    // Handing off to phase 2 (the fanfare-time slowdown) the instant phase
+    // 1's rotation actually finishes — via the real transitionend event
+    // rather than a guessed setTimeout duration — is what makes the speed
+    // change seamless. A fixed-delay timer here would either fire a beat
+    // too late (a brief freeze while the ball just sits there) or too
+    // early (cutting the spin short), and there's no one delay that's
+    // exactly right every time. The timer below is only a safety net in
+    // case the event never fires for some reason (e.g. a backgrounded
+    // tab) — without it, a missed event would stall the match entirely
+    // instead of just losing a bit of polish.
+    let advanced = false;
+    const advanceToFanfare = () => {
+      if (advanced) return;
+      advanced = true;
+      pivot.removeEventListener('transitionend', onPivotTransitionEnd);
+      clearTimeout(fallbackTimer);
+      finishSpin(outcome);
+    };
+    const onPivotTransitionEnd = (evt) => {
+      if (evt.target === pivot && evt.propertyName === 'transform') advanceToFanfare();
+    };
+    pivot.addEventListener('transitionend', onPivotTransitionEnd);
+    const fallbackTimer = setTimeout(advanceToFanfare, 3900);
+
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        canvas.style.transition = 'transform 3.6s cubic-bezier(0.15, 0.85, 0.2, 1)';
-        canvas.style.transform = 'rotate(' + totalRotation + 'deg)';
+        wheelEl.style.transition = 'transform 3.6s linear';
+        wheelEl.style.transform = 'rotate(' + wheelPhase1RotationDeg + 'deg)';
+        pivot.style.transition = 'transform 3.6s cubic-bezier(0.15, 0.85, 0.2, 1)';
+        pivot.style.transform = 'rotate(' + ballPhase1RotationDeg + 'deg)';
       });
     });
-    setTimeout(() => finishSpin(outcome), 3700);
+    // the ball drops from the outer track into its resting spot right as
+    // the rotation itself is finishing its slow-down
+    setTimeout(() => {
+      ball.style.transition = 'transform 0.5s ease-in';
+      ball.style.transform = 'translateY(-' + BALL_REST_RADIUS + 'px)';
+    }, 3200);
   });
+}
+
+// Once the ball has settled into its pocket, it should keep moving WITH the
+// wheel rather than sitting still while the wheel keeps turning underneath
+// it — so during the fanfare, both get the exact same additional rotation,
+// same timing, same easing, and slow to a stop together.
+function settleWheelDuringFanfare(durationMs) {
+  const wheelEl = document.getElementById('wheel-canvas');
+  const pivot = document.getElementById('ball-pivot');
+  const delta = 360 * WHEEL_PHASE2_TURNS;
+  // "decelerate" easing — starts at (roughly) full speed and only slows
+  // down from there, unlike the old curve which had a steep initial ramp
+  // that read as a brief speed-up right as the fanfare kicked in
+  const easing = 'cubic-bezier(0, 0, 0.2, 1)';
+  wheelEl.style.transition = 'transform ' + durationMs + 'ms ' + easing;
+  wheelEl.style.transform = 'rotate(' + (wheelPhase1RotationDeg + delta) + 'deg)';
+  pivot.style.transition = 'transform ' + durationMs + 'ms ' + easing;
+  pivot.style.transform = 'rotate(' + (ballPhase1RotationDeg + delta) + 'deg)';
 }
 
 function getWinProb(aKey, bKey) {
@@ -1336,65 +1444,429 @@ function renderWheelStats(segments, p1Key, p2Key) {
   document.getElementById('ev-value').textContent = evLine;
 }
 
+// Splits a whole number of slots among several categories in proportion to
+// their share of probability — the same idea as apportioning legislature
+// seats fairly by population. Every category with any probability at all
+// gets at least 1 slot, so the wheel can always land somewhere valid, even
+// for a rare outcome; the rest of the slots go to whichever categories are
+// most "owed" one, largest remainder first.
+function apportionSlots(items, totalSlots) {
+  const nonzero = items.filter(i => i.prob > 0);
+  const result = {};
+  if (nonzero.length === 0 || totalSlots <= 0) return result;
+  if (nonzero.length >= totalSlots) {
+    const sorted = [...nonzero].sort((a, b) => b.prob - a.prob).slice(0, totalSlots);
+    sorted.forEach(i => { result[i.key] = 1; });
+    return result;
+  }
+  nonzero.forEach(i => { result[i.key] = 1; });
+  const remainderSlots = totalSlots - nonzero.length;
+  const totalProb = nonzero.reduce((a, i) => a + i.prob, 0);
+  const shares = nonzero.map(i => {
+    const exact = remainderSlots * i.prob / totalProb;
+    return { key: i.key, floor: Math.floor(exact), rem: exact - Math.floor(exact) };
+  });
+  shares.forEach(s => { result[s.key] += s.floor; });
+  const given = shares.reduce((a, s) => a + s.floor, 0);
+  const leftover = remainderSlots - given;
+  shares.sort((a, b) => b.rem - a.rem);
+  for (let i = 0; i < leftover; i++) result[shares[i % shares.length].key]++;
+  return result;
+}
+
+// Interleaves several categories as evenly as possible — e.g. turns
+// {p1: 25, p2: 11} into a sequence that spreads the less-common one out
+// instead of clumping everything at one end, the same way a "who goes
+// next" fair-turns scheduler works: whichever category is proportionally
+// furthest behind its fair share goes next.
+function fairInterleave(counts) {
+  const keys = Object.keys(counts).filter(k => counts[k] > 0);
+  const assigned = {};
+  keys.forEach(k => { assigned[k] = 0; });
+  const total = keys.reduce((a, k) => a + counts[k], 0);
+  const result = [];
+  for (let i = 0; i < total; i++) {
+    let best = null, bestRatio = Infinity;
+    for (const k of keys) {
+      if (assigned[k] >= counts[k]) continue;
+      const ratio = (assigned[k] + 1) / counts[k];
+      if (ratio < bestRatio - 1e-9) { bestRatio = ratio; best = k; }
+    }
+    result.push(best);
+    assigned[best]++;
+  }
+  return result;
+}
+
+// Turns the probability-weighted segments (the ones actually used for the
+// dice roll) into a 38-pocket roulette-style layout for drawing. The two
+// Xtreme outcomes (one per player) always get exactly one pocket each,
+// placed on opposite sides like a real wheel's 0 and 00 — everything else
+// splits the remaining 36 pockets by actual probability, with player
+// colors spread out as evenly as the numbers allow instead of clumping.
+// Pure core: takes flat width tokens and returns a new set where nothing
+// is thinner than minWidth. A too-thin token first tries to merge into its
+// smallest same-type (same player + finish) sibling — same color, same
+// number, so the merge is seamless. If there's no sibling to merge into,
+// it's simply widened to minWidth instead. Total width is always exactly
+// conserved: expanding one token's width is paid for by shrinking the
+// OTHER, untouched tokens proportionally — never by shrinking a token that
+// was itself just fixed up, which would just undo the fix.
+function mergeThinSlices(tokens, minWidth) {
+  const items = tokens.map((t, i) => ({ ...t, orderKey: i }));
+
+  // Each pass fixes exactly one thin item, either by merging it into a
+  // sibling (which only ever removes an item) or by expanding it and
+  // shrinking everything else to pay for it (which can, in principle,
+  // push some other item below the minimum). Looping all the way back to
+  // rescanning everything after EVERY fix — instead of doing one pass and
+  // stopping — is what catches that knock-on case instead of leaving it
+  // for someone else to notice on screen.
+  let guard = items.length * 3 + 10;
+  while (guard-- > 0) {
+    let targetIdx = -1, targetWidth = Infinity;
+    items.forEach((it, i) => {
+      if (it.widthDeg < minWidth && it.widthDeg < targetWidth) { targetWidth = it.widthDeg; targetIdx = i; }
+    });
+    if (targetIdx === -1) break;
+    const target = items[targetIdx];
+
+    let partnerIdx = -1, partnerWidth = Infinity;
+    items.forEach((it, i) => {
+      if (i === targetIdx) return;
+      if (it.player === target.player && it.finish === target.finish && it.widthDeg < partnerWidth) {
+        partnerWidth = it.widthDeg; partnerIdx = i;
+      }
+    });
+
+    if (partnerIdx !== -1) {
+      items[partnerIdx].widthDeg += target.widthDeg;
+      items[partnerIdx].orderKey = Math.min(items[partnerIdx].orderKey, target.orderKey);
+      items.splice(targetIdx, 1);
+    } else {
+      const deficit = minWidth - target.widthDeg;
+      const others = items.filter((_, i) => i !== targetIdx);
+      const othersTotal = others.reduce((a, it) => a + it.widthDeg, 0);
+      if (othersTotal > deficit) {
+        const shrinkFactor = (othersTotal - deficit) / othersTotal;
+        others.forEach(it => { it.widthDeg *= shrinkFactor; });
+      }
+      target.widthDeg = minWidth;
+    }
+  }
+
+  items.sort((a, b) => a.orderKey - b.orderKey);
+  return items.map(it => ({ player: it.player, finish: it.finish, segRef: it.segRef, widthDeg: it.widthDeg }));
+}
+
+// The ball is a physical size — a slice thinner than it can't visually hold
+// it. This is purely cosmetic: it only reshuffles how the wheel is DRAWN,
+// never touches probabilities, so weightedSample's actual odds are exactly
+// the matchup data either way.
+const BALL_DIAMETER_PX = 9;
+// The ball's own footprint, in degrees, at the radius it rests at — the
+// base unit both the minimum and maximum slice-size rules are defined from.
+const BALL_SIZE_DEG = BALL_DIAMETER_PX * 180 / (BALL_REST_RADIUS * Math.PI);
+const MIN_SLICE_DEG = Math.max(9, BALL_SIZE_DEG * 1.4); // comfortable minimum, with some safety margin
+const MAX_SLICE_DEG = BALL_SIZE_DEG * 2.5;               // above this, a slice reads as one big blob rather than a pocket
+
+// A slice much wider than the ball doesn't look like a roulette pocket
+// anymore — it reads as one big flat region. Repeatedly halves any slice
+// still over the limit (so a truly enormous one gets quartered, eighthed,
+// etc. rather than just becoming two still-oversized halves) — the pieces
+// keep the same player/finish/segRef as the original, since this never
+// changes what outcome they represent, only how many pieces draw it.
+function splitOversizedSlices(tokens, maxWidth, minWidth) {
+  const items = tokens.map(t => ({ ...t }));
+  let guard = items.length * 4 + 20;
+  while (guard-- > 0) {
+    let idx = -1, widest = -Infinity;
+    items.forEach((it, i) => {
+      // never split a slice if doing so would create a piece thinner than
+      // the ball can hold — a slightly-too-wide slice is a minor cosmetic
+      // miss, but a too-thin one is the actual bug from before
+      if (it.widthDeg > maxWidth && it.widthDeg / 2 >= minWidth && it.widthDeg > widest) { widest = it.widthDeg; idx = i; }
+    });
+    if (idx === -1) break;
+    const halfWidth = items[idx].widthDeg / 2;
+    const piece = { player: items[idx].player, finish: items[idx].finish, segRef: items[idx].segRef, widthDeg: halfWidth };
+    items.splice(idx, 1, { ...piece }, { ...piece });
+  }
+  return items;
+}
+
+// Re-orders a flat set of tokens (order doesn't matter going in) so the
+// same player's color alternates as evenly as the actual mix of tokens
+// allows — reuses the same "whichever side is furthest behind its fair
+// share goes next" logic used to build the wheel's color pattern in the
+// first place, just applied again now that splitting oversized slices may
+// have created fresh same-color neighbors that need separating.
+function interleaveForAlternation(tokens) {
+  const byPlayer = { 1: tokens.filter(t => t.player === 1), 2: tokens.filter(t => t.player === 2) };
+  const order = fairInterleave({ 1: byPlayer[1].length, 2: byPlayer[2].length });
+  let i1 = 0, i2 = 0;
+  return order.map(p => (p === '1' ? byPlayer[1][i1++] : byPlayer[2][i2++]));
+}
+
+// Fixes up one half of the wheel (a green Xtreme slice plus its arc,
+// always exactly 180° combined) so every slice is comfortably sized for
+// the ball: too-thin ones get merged or expanded, too-wide ones get split
+// and spread out for alternation. The Xtreme slice itself is never split
+// or reordered — it stays fixed at the front of its half so the two green
+// slices always stay exactly opposite each other, no matter what else on
+// the wheel needed adjusting (it still benefits from the thin-slice
+// protection like everything else, just not the oversized-split step).
+function fixupHalfForBallFit(halfSlices) {
+  const tokens = halfSlices.map(s => ({ player: s.player, finish: s.finish, segRef: s.segRef, widthDeg: s.endDeg - s.startDeg }));
+  const afterMin = mergeThinSlices(tokens, MIN_SLICE_DEG);
+
+  const xtremeToken = afterMin.find(t => t.finish === 'Xtreme');
+  let arcTokens = afterMin.filter(t => t.finish !== 'Xtreme');
+  arcTokens = splitOversizedSlices(arcTokens, MAX_SLICE_DEG, MIN_SLICE_DEG);
+  arcTokens = interleaveForAlternation(arcTokens);
+
+  const ordered = [xtremeToken].concat(arcTokens);
+  let cum = halfSlices[0].startDeg;
+  return ordered.map(t => {
+    const s = { startDeg: cum, endDeg: cum + t.widthDeg, player: t.player, finish: t.finish, segRef: t.segRef };
+    cum += t.widthDeg;
+    return s;
+  });
+}
+
+function buildWheelSlices(segments) {
+  const segByKey = {};
+  segments.forEach(s => { segByKey[s.player + '|' + s.finish] = s; });
+
+  const xtremeP1 = segByKey['1|Xtreme'] || { player: 1, finish: 'Xtreme', prob: 0 };
+  const xtremeP2 = segByKey['2|Xtreme'] || { player: 2, finish: 'Xtreme', prob: 0 };
+
+  const nonXtreme = segments.filter(s => s.finish !== 'Xtreme');
+  const slotCounts = apportionSlots(
+    nonXtreme.map(s => ({ key: s.player + '|' + s.finish, prob: s.prob })),
+    WHEEL_SLOT_COUNT - 2
+  );
+
+  const p1Counts = {}, p2Counts = {};
+  nonXtreme.forEach(s => {
+    const n = slotCounts[s.player + '|' + s.finish] || 0;
+    if (n === 0) return;
+    (s.player === 1 ? p1Counts : p2Counts)[s.finish] = n;
+  });
+  const p1Total = Object.values(p1Counts).reduce((a, b) => a + b, 0);
+  const p2Total = Object.values(p2Counts).reduce((a, b) => a + b, 0);
+
+  const p1FinishSeq = fairInterleave(p1Counts);
+  const p2FinishSeq = fairInterleave(p2Counts);
+  const playerSeq = fairInterleave({ 1: p1Total, 2: p2Total });
+
+  let p1i = 0, p2i = 0;
+  const arcTokens = playerSeq.map(p => {
+    if (p === '1') {
+      const fin = p1FinishSeq[p1i++];
+      return { player: 1, finish: fin, segRef: segByKey['1|' + fin] };
+    }
+    const fin = p2FinishSeq[p2i++];
+    return { player: 2, finish: fin, segRef: segByKey['2|' + fin] };
+  });
+
+  const half = WHEEL_SLOT_COUNT / 2; // 19 — how many slot-positions make up half the wheel
+  const arc1 = arcTokens.slice(0, half - 1);  // 18 tokens
+  const arc2 = arcTokens.slice(half - 1);     // remaining 18 tokens
+
+  // Slice count decides how many pieces a category is chopped into (the
+  // roulette-style texture/alternation), but the WIDTH of each individual
+  // piece is still that category's true probability share divided evenly
+  // among its own pieces — so a category never looks artificially bigger
+  // or smaller than its real odds just because of how many pieces it got.
+  const naturalPct = t => {
+    const n = (t.player === 1 ? p1Counts : p2Counts)[t.finish];
+    return t.segRef.prob / n;
+  };
+  arc1.forEach(t => { t._naturalPct = naturalPct(t); });
+  arc2.forEach(t => { t._naturalPct = naturalPct(t); });
+  const arc1NaturalTotal = arc1.reduce((a, t) => a + t._naturalPct, 0);
+  const arc2NaturalTotal = arc2.reduce((a, t) => a + t._naturalPct, 0);
+
+  // Each Xtreme slice keeps its own true, unscaled probability width (so two
+  // Xtreme outcomes of different likelihood genuinely look different-sized)
+  // — everything else in its half of the wheel is scaled so the two halves
+  // still sum to exactly 50% each, keeping the green slices exactly opposite
+  // each other no matter how lopsided the rest of the matchup is.
+  const arc1Target = 50 - xtremeP1.prob;
+  const arc2Target = 50 - xtremeP2.prob;
+  const k1 = arc1NaturalTotal > 0 ? arc1Target / arc1NaturalTotal : 0;
+  const k2 = arc2NaturalTotal > 0 ? arc2Target / arc2NaturalTotal : 0;
+
+  const slices = [];
+  let cumPct = 0;
+  const pushSlice = (pct, player, finish, segRef) => {
+    slices.push({ startDeg: cumPct * 3.6, endDeg: (cumPct + pct) * 3.6, player, finish, segRef });
+    cumPct += pct;
+  };
+
+  pushSlice(xtremeP1.prob, 1, 'Xtreme', xtremeP1);
+  arc1.forEach(t => pushSlice(t._naturalPct * k1, t.player, t.finish, t.segRef));
+  pushSlice(xtremeP2.prob, 2, 'Xtreme', xtremeP2);
+  arc2.forEach(t => pushSlice(t._naturalPct * k2, t.player, t.finish, t.segRef));
+
+  const splitIdx = half; // slices[0..splitIdx) is half 1, slices[splitIdx..) is half 2
+  const half1Fixed = fixupHalfForBallFit(slices.slice(0, splitIdx));
+  const half2Fixed = fixupHalfForBallFit(slices.slice(splitIdx));
+  return half1Fixed.concat(half2Fixed);
+}
+
+// A simple stylized wood-grain fill for the wheel's center bowl — a ring of
+// alternating close brown tones (like a cut tree stump) plus a few faint
+// streaks, built entirely with canvas arcs so nothing external is needed.
+function drawWoodTexture(ctx, cx, cy, rOuter) {
+  const rings = 14;
+  for (let i = rings; i >= 1; i--) {
+    const rr = rOuter * i / rings;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+    ctx.fillStyle = i % 2 === 0 ? '#6b4226' : '#75492a';
+    ctx.fill();
+  }
+  ctx.save();
+  ctx.globalAlpha = 0.14;
+  ctx.strokeStyle = '#3f2716';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 10; i++) {
+    const ang = (i / 10) * Math.PI * 2 + 0.3;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(ang) * rOuter, cy + Math.sin(ang) * rOuter);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// A wooden cross-shaped spoke through the center hub, like the turret
+// spokes on a real wooden roulette wheel — two crossing bars with a
+// slightly darker outline so they read as carved wood, not flat paint.
+function drawWoodenCross(ctx, cx, cy, rHub) {
+  const armWidth = 13;
+  ctx.save();
+  ctx.fillStyle = '#8a5a2f';
+  ctx.strokeStyle = '#3f2716';
+  ctx.lineWidth = 1.5;
+  [0, Math.PI / 2].forEach(rot => {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(rot);
+    ctx.beginPath();
+    ctx.rect(-rHub, -armWidth / 2, rHub * 2, armWidth);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  });
+  ctx.beginPath();
+  ctx.arc(cx, cy, armWidth * 0.62, 0, Math.PI * 2);
+  ctx.fillStyle = '#9c6b3b';
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawWheel(segments) {
   const canvas = document.getElementById('wheel-canvas');
   const ctx = canvas.getContext('2d');
-  const cx = 140, cy = 140, r = 132, rInner = 132 * 0.52;
+  const cx = 140, cy = 140;
+  // outside in: thick brown ball track, then two equal-height colored
+  // bands (numbers + the band under them), separated and bounded by two
+  // thin gold rings, then a wood-textured hub in the center
+  const rTrackOuter = 132, rTrackInner = 118;
+  const rBandOuter = rTrackInner;
+  const rGold1 = 94;
+  const rGold2 = 70;
   ctx.clearRect(0, 0, 280, 280);
-  let cum = 0;
-  segments.forEach(seg => {
-    const startDeg = cum;
-    const endDeg = cum + seg.prob * 3.6;
-    const startRad = (startDeg - 90) * Math.PI / 180;
-    const endRad = (endDeg - 90) * Math.PI / 180;
+
+  drawWoodTexture(ctx, cx, cy, rGold2);
+  drawWoodenCross(ctx, cx, cy, rGold2);
+
+  const slices = buildWheelSlices(segments);
+  const bySegRef = new Map();
+
+  slices.forEach(slice => {
+    const startRad = (slice.startDeg - 90) * Math.PI / 180;
+    const endRad = (slice.endDeg - 90) * Math.PI / 180;
+    const isXtreme = slice.finish === 'Xtreme';
+    // Xtreme is two-toned: green (like a roulette 0/00) on the outer band
+    // with the number, but the inner band still shows whose Xtreme it is
+    const outerColor = isXtreme ? XTREME_COLOR : PLAYER_COLORS[slice.player];
+    const innerColor = PLAYER_COLORS[slice.player];
+
+    [[rBandOuter, rGold1, outerColor], [rGold1, rGold2, innerColor]].forEach(([rOuter, rInner, fillColor]) => {
+      ctx.beginPath();
+      ctx.arc(cx, cy, rOuter, startRad, endRad, false);
+      ctx.arc(cx, cy, rInner, endRad, startRad, true);
+      ctx.closePath();
+      ctx.fillStyle = fillColor;
+      ctx.fill();
+    });
+
+    const midRad = (startRad + endRad) / 2;
+    const textRadius = (rBandOuter + rGold1) / 2;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(midRad);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f4f5f6';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.fillText(String(POINTS[slice.finish]), textRadius, 0);
+    ctx.restore();
 
     ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.arc(cx, cy, rInner, startRad, endRad, false);
-    ctx.closePath();
-    ctx.fillStyle = PLAYER_COLORS[seg.player];
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, startRad, endRad, false);
-    ctx.arc(cx, cy, rInner, endRad, startRad, true);
-    ctx.closePath();
-    ctx.fillStyle = FINISH_COLORS[seg.finish] || '#8b93a1';
-    ctx.fill();
-
-    const degSpan = seg.prob * 3.6;
-    if (degSpan >= 11) {
-      const midRad = (startRad + endRad) / 2;
-      const textRadius = rInner + 8;
-      const darkText = seg.finish === 'Spin' || seg.finish === 'Over';
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(midRad);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = darkText ? '#0c0f13' : '#f4f5f6';
-      ctx.font = 'bold 10px sans-serif';
-      ctx.fillText(seg.finish, textRadius, 0);
-      ctx.restore();
-    }
-
-    ctx.beginPath();
-    ctx.moveTo(cx + Math.cos(startRad) * rInner, cy + Math.sin(startRad) * rInner);
-    ctx.lineTo(cx + Math.cos(startRad) * r, cy + Math.sin(startRad) * r);
-    ctx.strokeStyle = '#14171c';
-    ctx.lineWidth = 2;
+    ctx.moveTo(cx + Math.cos(startRad) * rBandOuter, cy + Math.sin(startRad) * rBandOuter);
+    ctx.lineTo(cx + Math.cos(startRad) * rGold2, cy + Math.sin(startRad) * rGold2);
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+    ctx.lineWidth = 1;
     ctx.stroke();
 
-    seg._start = startDeg;
-    seg._end = endDeg;
-    cum = endDeg;
+    if (slice.segRef) {
+      if (!bySegRef.has(slice.segRef)) bySegRef.set(slice.segRef, []);
+      bySegRef.get(slice.segRef).push(slice);
+    }
   });
 
+  // the two thin gold rings, drawn on top so they read as crisp accent lines
+  [rGold1, rGold2].forEach(rr => {
+    ctx.beginPath();
+    ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+    ctx.strokeStyle = '#d4af37';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  });
+
+  // thick brown border — the track the ball rolls around
   ctx.beginPath();
-  ctx.arc(cx, cy, rInner, 0, Math.PI * 2);
+  ctx.arc(cx, cy, (rTrackOuter + rTrackInner) / 2, 0, Math.PI * 2);
+  ctx.strokeStyle = '#4a2d17';
+  ctx.lineWidth = rTrackOuter - rTrackInner;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, rTrackOuter, 0, Math.PI * 2);
   ctx.strokeStyle = '#14171c';
   ctx.lineWidth = 2;
   ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy, rBandOuter, 0, Math.PI * 2);
+  ctx.strokeStyle = '#14171c';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Each original segment (the thing weightedSample actually picks from)
+  // may now be represented by several mini-slices on the wheel — any of
+  // them is an equally valid landing spot, so pick one at random each spin
+  // rather than always landing in the same place for the same outcome.
+  bySegRef.forEach((sliceGroup, segRef) => {
+    const chosen = sliceGroup[Math.floor(Math.random() * sliceGroup.length)];
+    segRef._start = chosen.startDeg;
+    segRef._end = chosen.endDeg;
+  });
 }
 
 function weightedSample(segments) {
@@ -1439,10 +1911,18 @@ function runCountdown(onGo) {
   }, 2650);
 }
 
+const FANFARE_INTRO_DURATIONS = { Spin: 550, Over: 600, Burst: 650, Xtreme: 750 };
+const FANFARE_HOLD_MS = 2000;
+const FANFARE_FADE_MS = 300;
+function fanfareTotalDuration(finish) {
+  return (FANFARE_INTRO_DURATIONS[finish] || 600) + FANFARE_HOLD_MS + FANFARE_FADE_MS;
+}
+
 function finishSpin(outcome) {
   spinning = false;
   const isMirror = p1Pick === p2Pick;
   const displayName = isMirror ? ('Player ' + outcome.player) : COMBOS[outcome.combo].blade;
+  settleWheelDuringFanfare(fanfareTotalDuration(outcome.finish));
   playFanfare(outcome.finish, POINTS[outcome.finish], displayName, () => resolveRound(outcome));
 }
 
@@ -1456,7 +1936,6 @@ function playFanfare(finish, points, displayName, callback) {
 
   const sparkColors = { Spin: '#2ecc71', Over: '#f1c40f', Burst: '#5b7fe0', Xtreme: '#ff6b6b' };
   const sparkCounts = { Spin: 0, Over: 6, Burst: 14, Xtreme: 24 };
-  const introDurations = { Spin: 550, Over: 600, Burst: 650, Xtreme: 750 };
   const count = sparkCounts[finish] || 0;
   for (let i = 0; i < count; i++) {
     const s = document.createElement('div');
@@ -1470,19 +1949,17 @@ function playFanfare(finish, points, displayName, callback) {
     wrap.appendChild(s);
   }
 
-  const introDuration = introDurations[finish] || 600;
-  const holdDuration = 2000;
-  const fadeDuration = 300;
+  const introDuration = FANFARE_INTRO_DURATIONS[finish] || 600;
 
   setTimeout(() => {
-    label.style.transition = 'opacity ' + fadeDuration + 'ms ease';
+    label.style.transition = 'opacity ' + FANFARE_FADE_MS + 'ms ease';
     label.style.opacity = '0';
-  }, introDuration + holdDuration);
+  }, introDuration + FANFARE_HOLD_MS);
 
   setTimeout(() => {
     wrap.innerHTML = '';
     callback();
-  }, introDuration + holdDuration + fadeDuration);
+  }, introDuration + FANFARE_HOLD_MS + FANFARE_FADE_MS);
 }
 
 function resolveRound(outcome) {
@@ -1643,6 +2120,24 @@ document.getElementById('mp-copy-btn').onclick = () => {
 document.getElementById('mp-error-back-btn').onclick = () => {
   location.href = location.origin + location.pathname;
 };
+
+document.getElementById('home-btn').onclick = () => {
+  location.href = location.origin + location.pathname;
+};
+
+// Shows the Home button on every screen except the mode-select screen
+// itself (no point offering "home" while already there). Rather than
+// hunting down and editing every place in the code that shows or hides a
+// screen — easy to miss one and end up with a stale button — this just
+// watches mode-select-screen's own visibility directly, so it always
+// stays correct no matter which function changed it.
+function updateHomeButtonVisibility() {
+  const onModeSelect = document.getElementById('mode-select-screen').style.display === 'block';
+  document.getElementById('home-btn').style.display = onModeSelect ? 'none' : 'flex';
+}
+new MutationObserver(updateHomeButtonVisibility)
+  .observe(document.getElementById('mode-select-screen'), { attributes: true, attributeFilter: ['style'] });
+updateHomeButtonVisibility();
 
 function initApp() {
   const params = new URLSearchParams(location.search);
