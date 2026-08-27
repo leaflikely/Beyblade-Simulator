@@ -518,6 +518,23 @@
     color: var(--text-dim);
     margin: 10px 0 0;
   }
+  .opponent-ready-line {
+    display: none;
+    text-align: center;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--good);
+    margin: 0 0 10px;
+  }
+  #shuffle-timer {
+    display: none;
+    text-align: center;
+    font-size: 13px;
+    font-family: ui-monospace, monospace;
+    color: var(--text-dim);
+    margin: 0 0 14px;
+  }
+  #shuffle-timer.timer-up { color: var(--bad); font-weight: 700; }
 </style>
 </head>
 <body>
@@ -588,12 +605,14 @@
       </div>
     </div>
     <p class="error-line" id="deck-error"></p>
+    <p class="opponent-ready-line" id="deck-opponent-ready">Opponent is ready — waiting on you</p>
     <p class="waiting-line" id="deck-waiting-line" style="display:none;"><span class="spinner-dot"></span><span id="deck-waiting-text"></span></p>
     <button class="btn btn-primary" id="start-match-btn" disabled>Start match</button>
   </div>
 
   <div id="shuffle-screen" style="display:none">
     <p class="shuffle-title" id="shuffle-title">Set your battle order</p>
+    <p id="shuffle-timer">20s to lock in your order</p>
     <div id="shuffle-score-row" style="display:none; align-items:center; justify-content:center; gap:28px; margin-bottom:20px; flex-wrap:wrap;">
       <div style="text-align:center;">
         <p class="stat-label" style="margin:0 0 2px;">Sets</p>
@@ -618,6 +637,7 @@
         <div id="p2-order-list"></div>
       </div>
     </div>
+    <p class="opponent-ready-line" id="order-opponent-ready">Opponent is ready — waiting on you</p>
     <p class="waiting-line" id="order-waiting-line" style="display:none;"><span class="spinner-dot"></span><span id="order-waiting-text"></span></p>
     <button class="btn btn-primary" id="confirm-shuffle-btn" disabled>Start battles</button>
   </div>
@@ -737,7 +757,7 @@ let shuffleNumber = 1;
 // Fill this in with your deployed Worker's address once you've followed the
 // multiplayer setup steps (see the project notes) — it looks like
 // 'wss://nc-blast-multiplayer.YOUR-SUBDOMAIN.workers.dev'
-const WORKER_URL = 'wss://nc-blast-multiplayer.danny61734.workers.dev';
+const WORKER_URL = 'wss://YOUR-WORKER-SUBDOMAIN.workers.dev';
 
 let isMultiplayer = false;
 let myPlayer = null;
@@ -746,6 +766,36 @@ let mpConnected = false;
 let myDeckLocked = false;
 let myOrderLocked = false;
 let awaitingNetworkOutcome = false;
+let shuffleTimerInterval = null;
+
+const SHUFFLE_TIME_LIMIT = 20;
+
+function startShuffleTimer() {
+  clearInterval(shuffleTimerInterval);
+  const el = document.getElementById('shuffle-timer');
+  if (!isMultiplayer) { el.style.display = 'none'; return; }
+  let remaining = SHUFFLE_TIME_LIMIT;
+  el.style.display = 'block';
+  el.classList.remove('timer-up');
+  el.textContent = remaining + 's to lock in your order';
+  shuffleTimerInterval = setInterval(() => {
+    remaining--;
+    if (remaining <= 0) {
+      remaining = 0;
+      el.textContent = "Time's up";
+      el.classList.add('timer-up');
+      clearInterval(shuffleTimerInterval);
+    } else {
+      el.textContent = remaining + 's to lock in your order';
+    }
+  }, 1000);
+}
+
+function stopShuffleTimer() {
+  clearInterval(shuffleTimerInterval);
+  document.getElementById('shuffle-timer').style.display = 'none';
+}
+
 
 function updateMpBadge() {
   const badge = document.getElementById('mp-badge');
@@ -758,6 +808,7 @@ function updateMpBadge() {
 }
 
 function showMpError(text) {
+  stopShuffleTimer();
   document.getElementById('mp-error-text').textContent = text;
   document.getElementById('mp-error-banner').style.display = 'block';
   ['mode-select-screen', 'mp-host-screen', 'mp-join-screen', 'deckbuild-screen', 'shuffle-screen', 'battle-screen']
@@ -823,7 +874,12 @@ function handleMpMessage(msg) {
   } else if (msg.type === 'ready') {
     mpConnected = true;
     updateMpBadge();
+    const hostStatus = document.getElementById('mp-host-status');
+    if (hostStatus) hostStatus.textContent = 'Opponent connected! Starting...';
     enterMultiplayerDeckbuild();
+  } else if (msg.type === 'opponentReady') {
+    const el = document.getElementById(msg.stage === 'deck' ? 'deck-opponent-ready' : 'order-opponent-ready');
+    if (el) el.style.display = 'block';
   } else if (msg.type === 'deckReveal') {
     p1Deck = msg.decks[1];
     p2Deck = msg.decks[2];
@@ -854,11 +910,14 @@ function handleMpMessage(msg) {
 
 function enterMultiplayerDeckbuild() {
   updateMpBadge();
+  document.getElementById('mp-host-screen').style.display = 'none';
+  document.getElementById('mp-join-screen').style.display = 'none';
   const oppPlayer = myPlayer === 1 ? 2 : 1;
   document.getElementById('p' + oppPlayer + '-deckcol').style.display = 'none';
   document.getElementById('p' + myPlayer + '-deckcol-h2').textContent = 'You';
   document.getElementById('mode-select-screen').style.display = 'none';
   document.getElementById('deckbuild-screen').style.display = 'block';
+  document.getElementById('deck-opponent-ready').style.display = 'none';
   renderComboList(1);
   renderComboList(2);
   renderDeckSummary(1);
@@ -977,6 +1036,7 @@ function enterShuffleScreen() {
   p2Order = [];
   myOrderLocked = false;
   document.getElementById('order-waiting-line').style.display = 'none';
+  document.getElementById('order-opponent-ready').style.display = 'none';
   document.getElementById('battle-screen').style.display = 'none';
   document.getElementById('shuffle-screen').style.display = 'block';
   if (isMultiplayer) {
@@ -984,6 +1044,7 @@ function enterShuffleScreen() {
     document.getElementById('p' + oppPlayer + '-ordercol').style.display = 'none';
     document.getElementById('p' + myPlayer + '-ordercol-h2').textContent = 'You';
   }
+  startShuffleTimer();
   document.getElementById('shuffle-title').textContent = 'Set ' + setNumber + ', shuffle ' + shuffleNumber + ' — set your battle order' +
     (isMultiplayer ? ' (hidden until you both lock in)' : '');
   const scoreRow = document.getElementById('shuffle-score-row');
@@ -1068,6 +1129,7 @@ function updateConfirmShuffleButton() {
 }
 
 function enterBattleFromShuffle() {
+  stopShuffleTimer();
   battleIdx = 0;
   document.getElementById('shuffle-screen').style.display = 'none';
   document.getElementById('battle-screen').style.display = 'block';
@@ -1129,6 +1191,20 @@ function renderQueues() {
 function runNextAutoBattle() {
   if (over) return;
   if (battleIdx >= 3) {
+    if (isMultiplayer) {
+      // no "start next shuffle" click needed in multiplayer — both screens
+      // reach this exact point independently off the same shared state
+      // (same battle outcomes from the server), so each side just moves on
+      // by itself rather than waiting on a button. The server still needs
+      // telling, though — it holds each side's locked-in order until BOTH
+      // arrive, and that has to be cleared out for the new shuffle, or a
+      // leftover order from the shuffle that just ended could get matched
+      // up with a fresh one and reveal early with stale data.
+      sendMp({ type: 'phase', phase: 'newShuffle' });
+      shuffleNumber++;
+      enterShuffleScreen();
+      return;
+    }
     document.getElementById('shuffle-needed-banner').style.display = 'block';
     document.getElementById('status-line').textContent = '';
     return;
@@ -1490,6 +1566,7 @@ document.getElementById('continue-set-btn').onclick = () => {
 
 function doResetMatch() {
   if (document.getElementById('deckbuild-screen').style.display === 'block') return;
+  stopShuffleTimer();
   p1Score = 0; p2Score = 0; p1Pick = null; p2Pick = null; over = false; currentSegments = null;
   p1Sets = 0; p2Sets = 0; setNumber = 1; matchOver = false;
   p1Deck = []; p2Deck = []; p1Order = []; p2Order = []; battleIdx = 0; shuffleNumber = 1; spinning = false;
@@ -1503,6 +1580,8 @@ function doResetMatch() {
   document.getElementById('result-banner').style.display = 'none';
   document.getElementById('deck-waiting-line').style.display = 'none';
   document.getElementById('order-waiting-line').style.display = 'none';
+  document.getElementById('deck-opponent-ready').style.display = 'none';
+  document.getElementById('order-opponent-ready').style.display = 'none';
   document.getElementById('log').innerHTML = '';
   document.getElementById('log-title').style.display = 'none';
   document.getElementById('battle-screen').style.display = 'none';
